@@ -1,7 +1,7 @@
 defmodule ExIceberg.Rest.CatalogIntegrationTest do
   use ExUnit.Case, async: true
   alias ExIceberg.Rest.Catalog
-  alias ExIceberg.{NamespaceIdent, Table, TableIdent}
+  alias ExIceberg.{NamespaceIdent, Table, TableIdent, Types}
   alias ExIceberg.Table.{ManifestsTable, MetadataTable, SnapshotsTable}
 
   @moduletag :integration
@@ -49,6 +49,9 @@ defmodule ExIceberg.Rest.CatalogIntegrationTest do
       field(:id, :long, required: true)
       field(:tags, ExIceberg.Types.list(:string, element_required: true))
       field(:metadata, ExIceberg.Types.map(:string, :string, value_required: false))
+      field(:flags, Types.list(:boolean))
+      field(:scores, Types.map(:string, :double))
+      field(:item, Types.struct([Types.field("date", :date)]))
 
       field(
         :address,
@@ -400,6 +403,10 @@ defmodule ExIceberg.Rest.CatalogIntegrationTest do
     defp persisted_fields(ctx, schema) do
       ident = TableIdent.new(ctx.namespace, schema.__table_name__())
       assert {:ok, _, _} = schema.create_table(ctx.catalog, ident)
+      Map.new(rest_fields(ctx, ident), &{&1["name"], &1["type"]})
+    end
+
+    defp rest_fields(ctx, ident) do
       metadata = load_metadata(ctx.catalog, ident)
       path = namespace_path(ctx.config.warehouse, ctx.namespace)
 
@@ -409,7 +416,7 @@ defmodule ExIceberg.Rest.CatalogIntegrationTest do
       assert iceberg["table-uuid"] == metadata["table_uuid"]
       [%{"fields" => fields}] = iceberg["schemas"]
       assert Enum.map(fields, & &1["name"]) == Enum.map(metadata["fields"], & &1["name"])
-      Map.new(fields, &{&1["name"], &1["type"]})
+      fields
     end
 
     test "stores all supported primitive types", ctx do
@@ -441,6 +448,17 @@ defmodule ExIceberg.Rest.CatalogIntegrationTest do
                  "value" => "string",
                  "value-required" => false
                },
+               "flags" => %{"type" => "list", "element" => "boolean", "element-required" => false},
+               "scores" => %{
+                 "type" => "map",
+                 "key" => "string",
+                 "value" => "double",
+                 "value-required" => false
+               },
+               "item" => %{
+                 "type" => "struct",
+                 "fields" => [%{"name" => "date", "type" => "date", "required" => false}]
+               },
                "address" => %{
                  "type" => "struct",
                  "fields" => [
@@ -450,6 +468,57 @@ defmodule ExIceberg.Rest.CatalogIntegrationTest do
                  ]
                }
              } = persisted_fields(ctx, ComplexTypesSchema)
+    end
+
+    test "preserves parameters and requiredness in nested map keys and values", ctx do
+      key = Types.struct([Types.field("hash", Types.fixed(16), required: true)])
+      value = Types.list(Types.decimal(12, 3), element_required: false)
+      field = Types.field("prices", Types.map(key, value, value_required: true), required: true)
+
+      assert {:ok, _, _} = Catalog.create_table(ctx.catalog, ctx.ident, [field])
+
+      assert [
+               %{
+                 "name" => "prices",
+                 "required" => true,
+                 "type" => %{
+                   "type" => "map",
+                   "key" => %{
+                     "type" => "struct",
+                     "fields" => [%{"name" => "hash", "type" => "fixed[16]", "required" => true}]
+                   },
+                   "value-required" => true,
+                   "value" => %{
+                     "type" => "list",
+                     "element-required" => false,
+                     "element" => "decimal(12, 3)"
+                   }
+                 }
+               }
+             ] = rest_fields(ctx, ctx.ident)
+    end
+
+    test "accepts eight nested containers", ctx do
+      type = Enum.reduce(1..8, :uuid, fn _, type -> Types.list(type) end)
+      fields = [Types.field("data", type)]
+      assert {:ok, _, _} = Catalog.create_table(ctx.catalog, ctx.ident, fields)
+      assert [%{"type" => stored}] = rest_fields(ctx, ctx.ident)
+      assert get_in(stored, List.duplicate("element", 8)) == "uuid"
+    end
+
+    test "unsupported types and excessive nesting leave no table", ctx do
+      too_deep = Enum.reduce(1..8, Types.map(:long, :int), fn _, type -> Types.list(type) end)
+
+      for {type, path, kind} <- [
+            {Types.list(Types.map(:string, :unknown)), "data.element.value", "unknown"},
+            {too_deep, "data" <> String.duplicate(".element", 8), "map"}
+          ] do
+        fields = [Types.field("data", type)]
+        assert {:error, _, reason} = Catalog.create_table(ctx.catalog, ctx.ident, fields)
+        assert reason =~ path
+        assert reason =~ kind
+        assert {:ok, _, false} = Catalog.table_exists?(ctx.catalog, ctx.ident)
+      end
     end
   end
 

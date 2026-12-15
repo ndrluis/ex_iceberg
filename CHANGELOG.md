@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+* Preserve nested field types, parameters and requiredness when creating tables. Unsupported types and nesting beyond eight levels now return an error with the field path instead of silently using `string` (#59).
+
 ## [0.4.0]
 
 ### Added

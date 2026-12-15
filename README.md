@@ -51,6 +51,31 @@ table = ExIceberg.TableIdent.new(namespace, "my_table")
 {:ok, catalog, exists?} = ExIceberg.Rest.Catalog.table_exists?(catalog, table)
 ```
 
+### Nested table fields
+
+`ExIceberg.Schema` and `ExIceberg.Rest.Catalog.create_table/4` accept up to eight
+nested lists, maps or structs per field path. The table itself does not count.
+Map keys and values can both be nested. Keys are always required; fields,
+list elements and map values are optional unless marked otherwise.
+
+```elixir
+alias ExIceberg.Types
+
+prices = Types.map(:uuid, Types.list(Types.decimal(12, 3), element_required: true),
+  value_required: true
+)
+
+fields = [Types.field("prices", prices, required: true)]
+{:ok, catalog, table} = ExIceberg.Rest.Catalog.create_table(catalog, table, fields)
+```
+
+At any depth, supported leaf types are `:boolean`, `:int`, `:long`, `:float`,
+`:double`, `:string`, `:uuid`, `:date`, `:timestamp`, `:binary`, `Types.decimal/2`
+(precision 1–38, scale 0–precision) and `Types.fixed/1` (length 1–2,147,483,647).
+An unsupported type or excessive nesting returns `{:error, catalog, reason}`
+before contacting the catalog. The reason identifies the type and its path,
+for example `prices.value.element`.
+
 ### OAuth2 Authentication
 
 ```elixir
