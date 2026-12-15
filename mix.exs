@@ -1,7 +1,8 @@
 defmodule ExIceberg.MixProject do
   use Mix.Project
 
-  @version "0.4.0-dev"
+  @version "0.4.0"
+  @source_url "https://github.com/ndrluis/ex_iceberg"
   @description "ExIceberg is an Elixir library for interacting with Apache Iceberg."
 
   def project do
@@ -10,15 +11,18 @@ defmodule ExIceberg.MixProject do
       name: "ExIceberg",
       version: @version,
       description: @description,
-      elixir: "~> 1.16",
+      elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
-      preferred_cli_env: [
-        "test.integration": :test
-      ],
+      source_url: @source_url,
+      docs: [main: "readme", extras: ["README.md", "CHANGELOG.md"], source_ref: "v#{@version}"],
       deps: deps(),
       aliases: aliases(),
       package: package()
     ]
+  end
+
+  def cli do
+    [preferred_envs: ["test.integration": :test]]
   end
 
   def application do
@@ -40,12 +44,11 @@ defmodule ExIceberg.MixProject do
 
   defp deps do
     [
-      {:req, "~> 0.5"},
+      {:req, "~> 0.5", only: :test},
       {:jason, "~> 1.2"},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false},
-      {:plug, "~> 1.0"},
       {:rustler, "~> 0.37", optional: true},
-      {:rustler_precompiled, "~> 0.8"}
+      {:rustler_precompiled, "~> 0.10.1"}
     ]
   end
 
@@ -53,15 +56,19 @@ defmodule ExIceberg.MixProject do
     [
       files: [
         "lib",
-        "native",
-        "checksum-*.exs",
+        "native/ex_iceberg/.cargo/config.toml",
+        "native/ex_iceberg/Cargo.toml",
+        "native/ex_iceberg/Cargo.lock",
+        "native/ex_iceberg/Cross.toml",
+        "native/ex_iceberg/src",
+        "checksum-Elixir.ExIceberg.Nif.exs",
         "mix.exs",
+        "README.md",
+        "CHANGELOG.md",
         "LICENSE"
       ],
       licenses: ["Apache-2.0"],
-      links: %{
-        "GitHub" => "https://github.com/ndrluis/ex_iceberg"
-      }
+      links: %{"GitHub" => @source_url}
     ]
   end
 end

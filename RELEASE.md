@@ -6,24 +6,34 @@ is a bit more involved than it would be otherwise.
 
 1. Open a PR with any changes needed for the release.
 
-- This must include at least updating the `@version` in `mix.exs` and any other files that
-  reference it, like `README.md`. It must also include updating `CHANGELOG.md` to reflect the
-  release.
+   Update `@version` in `mix.exs`, the crate version in `native/ex_iceberg/Cargo.toml`
+   and `Cargo.lock`, the dependency in `README.md`, and the release notes in `CHANGELOG.md`.
 
 2. Once the PR is merged, cut a GitHub release with information from the changelog and tag the
    commit with the version number (format: `vx.x.x`).
-3. This will kick off the "Precompile NIFs" GitHub Action. Wait for this to complete.
-4. While the NIFs are compiling, ensure you have the latest version of `main` and don't have any
-   intermediate builds by running `rm -rf native/ex_iceberg/target`.
-5. Once the NIFs are built, use:
+3. Wait for every target in the "Precomp NIFs" GitHub Action to finish. Verify that
+   all nine archives are attached to the release.
+4. From a clean checkout of the release tag, generate `checksum-Elixir.ExIceberg.Nif.exs`
+   from the published archives. Do not skip unavailable targets.
 
-        EX_ICEBERG_BUILD=true mix rustler_precompiled.download ExIceberg.Nif --all --print
+   ```bash
+   mix deps.get
+   EX_ICEBERG_BUILD=true mix rustler_precompiled.download ExIceberg.Nif --all --print
+   ```
 
-   to download all the artifacts and generate the checksum file.
-6. Create the `checksum-Elixir.ExIceberg.Nif.exs` file with the SHA 256 contents from the previous step.
-7. Paste the SHA 256 contents into the release description on GitHub.
-8. Run `mix hex.publish` - please double check the dependencies and files, and confirm.
-9. Bump the version in the `mix.exs` and add the `-dev` flag to it (e.g., `0.3.1-dev`).
+5. Compare the SHA-256 hashes with the release assets and paste them into the GitHub
+   release description. Test the precompiled path without `EX_ICEBERG_BUILD` set:
+
+   ```bash
+   mix compile --force --warnings-as-errors
+   mix test
+   mix hex.build
+   mix hex.publish --dry-run
+   ```
+
+6. Confirm the package includes the checksum file, the Rust sources and lockfile,
+   and no local binaries. Run `mix hex.publish` and confirm the package and docs.
+7. Bump `@version` in `mix.exs` to the next development version (e.g., `0.4.1-dev`).
 
 ## Additional Notes
 
@@ -32,7 +42,7 @@ is a bit more involved than it would be otherwise.
 The precompiled NIFs are built for the following platforms:
 
 - **macOS**: `aarch64-apple-darwin` (Apple Silicon), `x86_64-apple-darwin` (Intel)
-- **Linux**: `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`
+- **Linux**: `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `arm-unknown-linux-gnueabihf`
 - **Windows**: `x86_64-pc-windows-msvc`, `x86_64-pc-windows-gnu`
 
 ### NIF Versions
@@ -55,6 +65,6 @@ If checksums don't match:
 
 For development or testing, you can force local compilation:
 
-    EX_ICEBERG_BUILD=true mix deps.compile ex_iceberg
+    EX_ICEBERG_BUILD=true mix compile --force
 
 This bypasses the precompiled binary download and compiles from source.

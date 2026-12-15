@@ -1,6 +1,12 @@
 defmodule ExIceberg.Rest.CatalogConfig do
-  @moduledoc false
+  @moduledoc """
+  Connection settings for an Iceberg REST catalog.
 
+  Pass a map with the catalog `:uri` and `:warehouse` to `ExIceberg.Rest.Catalog.new/2`.
+  For authentication, supply a bearer `:token` or OAuth2 `:credential` and `:oauth2_server_uri`.
+  """
+
+  @derive {Inspect, except: [:token, :credential]}
   defstruct [
     :uri,
     :warehouse,

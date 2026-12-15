@@ -11,12 +11,15 @@
 
 ## Installation
 
+ExIceberg requires Elixir 1.18 or later. CI tests Elixir 1.18 on Erlang/OTP 27,
+1.19 on OTP 28, and 1.20 on OTP 29.
+
 Add `ex_iceberg` to your `mix.exs` dependencies:
 
 ```elixir
 def deps do
   [
-    {:ex_iceberg, "~> 0.3.0"}
+    {:ex_iceberg, "~> 0.4.0"}
   ]
 end
 ```
@@ -28,8 +31,9 @@ end
 ```elixir
 # Configure catalog
 config = %{
-  uri: "http://localhost:8181/catalog",
-  warehouse: "my_warehouse"
+  uri: "http://localhost:8181/api/catalog",
+  warehouse: "my_warehouse",
+  token: System.fetch_env!("POLARIS_TOKEN")
 }
 
 # Create catalog instance
@@ -39,21 +43,23 @@ catalog = ExIceberg.Rest.Catalog.new("my_catalog", config)
 {:ok, catalog, namespaces} = ExIceberg.Rest.Catalog.list_namespaces(catalog)
 
 # Create namespace
-{:ok, catalog, _} = ExIceberg.Rest.Catalog.create_namespace(catalog, "my_namespace", %{})
+namespace = ExIceberg.NamespaceIdent.new("my_namespace")
+{:ok, catalog, _} = ExIceberg.Rest.Catalog.create_namespace(catalog, namespace)
 
 # Check if table exists
-{:ok, catalog, exists?} = ExIceberg.Rest.Catalog.table_exists?(catalog, "my_namespace", "my_table")
+table = ExIceberg.TableIdent.new(namespace, "my_table")
+{:ok, catalog, exists?} = ExIceberg.Rest.Catalog.table_exists?(catalog, table)
 ```
 
 ### OAuth2 Authentication
 
 ```elixir
 config = %{
-  uri: "http://localhost:8181/catalog",
+  uri: "http://localhost:8181/api/catalog",
   warehouse: "my_warehouse",
   credential: "client_id:client_secret",
-  oauth2_server_uri: "http://keycloak:8080/realms/iceberg/protocol/openid-connect/token",
-  scope: "catalog"
+  oauth2_server_uri: "http://localhost:8181/api/catalog/v1/oauth/tokens",
+  scope: "PRINCIPAL_ROLE:ALL"
 }
 
 catalog = ExIceberg.Rest.Catalog.new("my_catalog", config)
@@ -63,7 +69,7 @@ catalog = ExIceberg.Rest.Catalog.new("my_catalog", config)
 
 ### Prerequisites
 
-- Elixir 1.16+
+- Elixir and Erlang/OTP (see `.tool-versions` for the development versions)
 - Rust 1.95+ for local compilation. Use the version in `rust-toolchain.toml` with rustup to avoid [NIF loading failures on macOS 27](https://github.com/rust-lang/rust/issues/157750).
 - Docker (for integration tests)
 
@@ -73,16 +79,23 @@ catalog = ExIceberg.Rest.Catalog.new("my_catalog", config)
 # Install dependencies
 mix deps.get
 
-# Compile (downloads precompiled binaries automatically)
+# Build from source when working from a Git checkout
+export EX_ICEBERG_BUILD=true
 mix compile
 
 # Run tests
 mix test
 
-# Run integration tests (requires Docker)
-docker-compose up -d
+# Run integration tests (requires Docker Compose v2)
+docker compose up -d --wait
 mix test.integration
+docker compose down
 ```
+
+The integration suite creates a temporary catalog in Apache Polaris on `127.0.0.1:8181`
+and removes it after the run. Polaris uses its built-in OAuth2 server, an in-memory
+metastore and container-local files. This setup is for testing only. In the examples
+above, `warehouse` is the name of an existing Polaris catalog.
 
 ### Force Local Compilation
 
@@ -102,11 +115,11 @@ EX_ICEBERG_BUILD=true mix compile
 
 ## License
 
-This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the [Apache License 2.0](https://github.com/ndrluis/ex_iceberg/blob/main/LICENSE).
 
 ## Acknowledgments
 
 - Built on [iceberg-rust](https://github.com/apache/iceberg-rust) - The official Rust implementation of Apache Iceberg
 - Inspired by [Ecto](https://github.com/elixir-ecto/ecto) - For the schema definition API
 - Uses [Rustler](https://github.com/rusterlium/rustler) - For seamless Elixir/Rust integration
-- Testing environment powered by [Lakekeeper](https://github.com/lakekeeper/lakekeeper) - Modern Iceberg REST catalog implementation
+- Integration tests use [Apache Polaris](https://polaris.apache.org/), an Iceberg REST catalog.

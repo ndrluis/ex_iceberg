@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0]
+
 ### Added
 
 * Add Table module with metadata access and inspection capabilities
@@ -19,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+* **BREAKING**: Require Elixir 1.18 or later. Drop support for 1.16 and 1.17 and add CI coverage for 1.19 and 1.20.
+* Remove Req and Plug from runtime dependencies.
 * Update iceberg-rust to 0.11.0. Building from source now requires Rust 1.95 or later.
 * Improve Rust code idiomaticity by refactoring build_config() method to use pattern matching instead of if-else chains
 * **BREAKING**: All catalog functions now require structured identifiers (NamespaceIdent/TableIdent) instead of strings
@@ -31,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * Fix HTTPS to HTTP conversion issue when connecting to production Iceberg clusters with Keycloak authentication
 * Fix OAuth2 authentication missing content-type header issue
+
+### Security
+
+* Update native dependencies to address security advisories in TLS, HTTP, JSON and compression libraries.
+* Use Rustls with the system trust store for catalog HTTPS requests.
+* Omit OAuth2 credentials and bearer tokens when inspecting a catalog or its configuration.
 
 ## [0.3.0]
 
