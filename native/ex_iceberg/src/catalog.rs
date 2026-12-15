@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
-use iceberg::spec::{ListType, MapType, NestedField, PrimitiveType, Schema, StructType, Type};
 use iceberg::table::Table;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_catalog_rest::{RestCatalog, RestCatalogBuilder};
@@ -11,7 +10,7 @@ use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 
 use crate::atoms;
 use crate::table::SmartTableResource;
-use crate::types::{ElixirNamespaceIdent, ElixirTableIdent, IcebergField, IcebergFieldType};
+use crate::types::{table_schema, ElixirNamespaceIdent, ElixirTableIdent, IcebergField};
 
 impl From<ElixirNamespaceIdent> for NamespaceIdent {
     fn from(elixir_ns: ElixirNamespaceIdent) -> Self {
@@ -230,128 +229,14 @@ pub fn rest_catalog_drop_table(
 pub fn rest_catalog_create_table(
     catalog_resource: ResourceArc<RestCatalogResource>,
     table_ident: ElixirTableIdent,
-    fields: Vec<IcebergField>,
+    fields: Vec<IcebergField<'_>>,
     properties: HashMap<String, String>,
 ) -> TableResult {
+    let table_schema = match table_schema(fields) {
+        Ok(schema) => schema,
+        Err(reason) => return TableResult::Error(format!("Failed to create table: {reason}")),
+    };
     let table_ident: TableIdent = table_ident.into();
-
-    // Convert IcebergField to NestedField
-    let nested_fields: Vec<Arc<NestedField>> = fields
-        .into_iter()
-        .enumerate()
-        .map(|(index, field)| {
-            let field_type = match field.field_type {
-                IcebergFieldType::Boolean => Type::Primitive(PrimitiveType::Boolean),
-                IcebergFieldType::Int => Type::Primitive(PrimitiveType::Int),
-                IcebergFieldType::Long => Type::Primitive(PrimitiveType::Long),
-                IcebergFieldType::Float => Type::Primitive(PrimitiveType::Float),
-                IcebergFieldType::Double => Type::Primitive(PrimitiveType::Double),
-                IcebergFieldType::String => Type::Primitive(PrimitiveType::String),
-                IcebergFieldType::Uuid => Type::Primitive(PrimitiveType::Uuid),
-                IcebergFieldType::Date => Type::Primitive(PrimitiveType::Date),
-                IcebergFieldType::Timestamp => Type::Primitive(PrimitiveType::Timestamp),
-                IcebergFieldType::Binary => Type::Primitive(PrimitiveType::Binary),
-                IcebergFieldType::Decimal { precision, scale } => {
-                    Type::Primitive(PrimitiveType::Decimal { precision, scale })
-                }
-                IcebergFieldType::Fixed { length } => {
-                    Type::Primitive(PrimitiveType::Fixed(length.into()))
-                }
-                IcebergFieldType::List {
-                    element_type,
-                    element_required,
-                } => {
-                    let element_field_type = match *element_type {
-                        IcebergFieldType::String => Type::Primitive(PrimitiveType::String),
-                        IcebergFieldType::Long => Type::Primitive(PrimitiveType::Long),
-                        IcebergFieldType::Int => Type::Primitive(PrimitiveType::Int),
-                        _ => Type::Primitive(PrimitiveType::String), // Default fallback
-                    };
-                    Type::List(ListType {
-                        element_field: NestedField::new(
-                            index as i32 * 1000 + 1,
-                            "element",
-                            element_field_type,
-                            element_required,
-                        )
-                        .into(),
-                    })
-                }
-                IcebergFieldType::Map {
-                    key_type,
-                    value_type,
-                    value_required,
-                } => {
-                    let key_field_type = match *key_type {
-                        IcebergFieldType::String => Type::Primitive(PrimitiveType::String),
-                        IcebergFieldType::Long => Type::Primitive(PrimitiveType::Long),
-                        IcebergFieldType::Int => Type::Primitive(PrimitiveType::Int),
-                        _ => Type::Primitive(PrimitiveType::String), // Default fallback
-                    };
-                    let value_field_type = match *value_type {
-                        IcebergFieldType::String => Type::Primitive(PrimitiveType::String),
-                        IcebergFieldType::Long => Type::Primitive(PrimitiveType::Long),
-                        IcebergFieldType::Int => Type::Primitive(PrimitiveType::Int),
-                        _ => Type::Primitive(PrimitiveType::String), // Default fallback
-                    };
-
-                    Type::Map(MapType {
-                        key_field: NestedField::new(
-                            index as i32 * 1000 + 1,
-                            "key",
-                            key_field_type,
-                            true,
-                        )
-                        .into(),
-                        value_field: NestedField::new(
-                            index as i32 * 1000 + 2,
-                            "value",
-                            value_field_type,
-                            value_required,
-                        )
-                        .into(),
-                    })
-                }
-                IcebergFieldType::Struct { fields } => {
-                    let struct_fields: Vec<Arc<NestedField>> = fields
-                        .into_iter()
-                        .enumerate()
-                        .map(|(struct_index, struct_field)| {
-                            let struct_field_type = match struct_field.field_type {
-                                IcebergFieldType::String => Type::Primitive(PrimitiveType::String),
-                                IcebergFieldType::Long => Type::Primitive(PrimitiveType::Long),
-                                IcebergFieldType::Int => Type::Primitive(PrimitiveType::Int),
-                                _ => Type::Primitive(PrimitiveType::String), // Default fallback
-                            };
-                            Arc::new(NestedField::new(
-                                index as i32 * 1000 + struct_index as i32 + 10,
-                                struct_field.name,
-                                struct_field_type,
-                                struct_field.required,
-                            ))
-                        })
-                        .collect();
-
-                    Type::Struct(StructType::new(struct_fields))
-                }
-            };
-
-            Arc::new(NestedField::new(
-                (index + 1) as i32,
-                field.name,
-                field_type,
-                field.required,
-            ))
-        })
-        .collect();
-
-    // Create the schema
-    let table_schema = Schema::builder()
-        .with_fields(nested_fields)
-        .build()
-        .unwrap();
-
-    // Create table creation spec
     let table_creation = TableCreation::builder()
         .name(table_ident.name.clone())
         .schema(table_schema)
