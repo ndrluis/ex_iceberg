@@ -4,8 +4,10 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 
 use iceberg::spec::{ListType, MapType, NestedField, PrimitiveType, Schema, StructType, Type};
+use iceberg::table::Table;
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_catalog_rest::{RestCatalog, RestCatalogBuilder};
+use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 
 use crate::atoms;
 use crate::table::SmartTableResource;
@@ -38,43 +40,39 @@ impl From<TableIdent> for ElixirTableIdent {
     }
 }
 
-// REST Catalog Resource for wrapping iceberg-rust RestCatalog
 pub struct RestCatalogResource {
-    uri: String,
-    warehouse: Option<String>,
     props: HashMap<String, String>,
-    runtime: Arc<Runtime>,
+    runtime: Runtime,
 }
-
-unsafe impl Send for RestCatalogResource {}
-unsafe impl Sync for RestCatalogResource {}
 
 #[rustler::resource_impl]
 impl rustler::Resource for RestCatalogResource {}
 
 impl RestCatalogResource {
-    pub fn new(uri: String, warehouse: Option<String>, props: HashMap<String, String>) -> Self {
+    pub fn new(uri: String, warehouse: Option<String>, mut props: HashMap<String, String>) -> Self {
+        props.insert("uri".to_string(), uri);
+        if let Some(warehouse) = warehouse {
+            props.insert("warehouse".to_string(), warehouse);
+        }
+
         Self {
-            uri,
-            warehouse,
             props,
-            runtime: Arc::new(Runtime::new().unwrap()),
+            runtime: Runtime::new().unwrap(),
         }
     }
 
     pub async fn get_catalog(&self) -> iceberg::Result<RestCatalog> {
-        let mut props = self.props.clone();
-
-        // Add required properties
-        props.insert("uri".to_string(), self.uri.clone());
-        if let Some(warehouse) = &self.warehouse {
-            props.insert("warehouse".to_string(), warehouse.clone());
-        }
-
-        // Create catalog using the new builder API
         RestCatalogBuilder::default()
-            .load("ex_iceberg", props)
+            .with_storage_factory(Arc::new(OpenDalResolvingStorageFactory::new()))
+            .load("ex_iceberg", self.props.clone())
             .await
+    }
+
+    pub(crate) fn load_table(&self, ident: &TableIdent) -> iceberg::Result<Table> {
+        self.runtime.block_on(async {
+            let catalog = self.get_catalog().await?;
+            catalog.load_table(ident).await
+        })
     }
 }
 
@@ -134,9 +132,7 @@ pub fn rest_catalog_new(config: CatalogConfig) -> (Atom, ResourceArc<RestCatalog
 pub fn rest_catalog_list_namespaces(
     catalog_resource: ResourceArc<RestCatalogResource>,
 ) -> (Atom, Vec<ElixirNamespaceIdent>) {
-    let runtime = catalog_resource.runtime.clone();
-
-    let result = runtime.block_on(async {
+    let result = catalog_resource.runtime.block_on(async {
         let catalog = catalog_resource.get_catalog().await?;
         catalog.list_namespaces(None).await
     });
@@ -165,10 +161,9 @@ pub fn rest_catalog_create_namespace(
     namespace: ElixirNamespaceIdent,
     properties: HashMap<String, String>,
 ) -> (Atom, ElixirNamespaceIdent) {
-    let runtime = catalog_resource.runtime.clone();
     let namespace_ident: NamespaceIdent = namespace.into();
 
-    let result = runtime.block_on(async {
+    let result = catalog_resource.runtime.block_on(async {
         let catalog = catalog_resource.get_catalog().await?;
         catalog.create_namespace(&namespace_ident, properties).await
     });
@@ -192,10 +187,9 @@ pub fn rest_catalog_table_exists(
     catalog_resource: ResourceArc<RestCatalogResource>,
     table_ident: ElixirTableIdent,
 ) -> (Atom, bool) {
-    let runtime = catalog_resource.runtime.clone();
     let table_ident: TableIdent = table_ident.into();
 
-    let result = runtime.block_on(async {
+    let result = catalog_resource.runtime.block_on(async {
         let catalog = catalog_resource.get_catalog().await?;
         catalog.table_exists(&table_ident).await
     });
@@ -211,10 +205,9 @@ pub fn rest_catalog_drop_table(
     catalog_resource: ResourceArc<RestCatalogResource>,
     table_ident: ElixirTableIdent,
 ) -> (Atom, ElixirTableIdent) {
-    let runtime = catalog_resource.runtime.clone();
     let table_ident_rust: TableIdent = table_ident.clone().into();
 
-    let result = runtime.block_on(async {
+    let result = catalog_resource.runtime.block_on(async {
         let catalog = catalog_resource.get_catalog().await?;
         catalog.drop_table(&table_ident_rust).await
     });
@@ -240,12 +233,7 @@ pub fn rest_catalog_create_table(
     fields: Vec<IcebergField>,
     properties: HashMap<String, String>,
 ) -> TableResult {
-    let runtime = catalog_resource.runtime.clone();
-
-    // Extract namespace and table name
-    let namespace = table_ident.namespace.parts.join(".");
-    let table_name = table_ident.name.clone();
-    let namespace_ident: NamespaceIdent = table_ident.namespace.clone().into();
+    let table_ident: TableIdent = table_ident.into();
 
     // Convert IcebergField to NestedField
     let nested_fields: Vec<Arc<NestedField>> = fields
@@ -365,29 +353,23 @@ pub fn rest_catalog_create_table(
 
     // Create table creation spec
     let table_creation = TableCreation::builder()
-        .name(table_name.clone())
+        .name(table_ident.name.clone())
         .schema(table_schema)
         .properties(properties)
         .build();
 
-    let result = runtime.block_on(async {
+    let result = catalog_resource.runtime.block_on(async {
         let catalog = catalog_resource.get_catalog().await?;
-        catalog.create_table(&namespace_ident, table_creation).await
+        catalog
+            .create_table(table_ident.namespace(), table_creation)
+            .await
     });
 
     match result {
-        Ok(_table) => {
-            // Table created successfully, return SmartTableResource like load_table
-            let table_resource = SmartTableResource::new(
-                catalog_resource.uri.clone(),
-                catalog_resource.warehouse.clone(),
-                catalog_resource.props.clone(),
-                namespace,
-                table_name,
-                catalog_resource.runtime.clone(),
-            );
-            TableResult::Ok(ResourceArc::new(table_resource))
-        }
+        Ok(_) => TableResult::Ok(ResourceArc::new(SmartTableResource::new(
+            catalog_resource,
+            table_ident,
+        ))),
         Err(e) => TableResult::Error(format!("Failed to create table: {}", e)),
     }
 }
@@ -397,31 +379,13 @@ pub fn rest_catalog_load_table(
     catalog_resource: ResourceArc<RestCatalogResource>,
     table_ident: ElixirTableIdent,
 ) -> TableResult {
-    let runtime = catalog_resource.runtime.clone();
+    let table_ident = table_ident.into();
 
-    let namespace = table_ident.namespace.parts.join(".");
-    let table_name = table_ident.name.clone();
-    let table_ident_rust: TableIdent = table_ident.into();
-
-    // First check if table exists by trying to load it
-    let load_result = runtime.block_on(async {
-        let catalog = catalog_resource.get_catalog().await?;
-        catalog.load_table(&table_ident_rust).await
-    });
-
-    match load_result {
-        Ok(_table) => {
-            // Table exists, create SmartTableResource
-            let table_resource = SmartTableResource::new(
-                catalog_resource.uri.clone(),
-                catalog_resource.warehouse.clone(),
-                catalog_resource.props.clone(),
-                namespace,
-                table_name,
-                catalog_resource.runtime.clone(),
-            );
-            TableResult::Ok(ResourceArc::new(table_resource))
-        }
+    match catalog_resource.load_table(&table_ident) {
+        Ok(_) => TableResult::Ok(ResourceArc::new(SmartTableResource::new(
+            catalog_resource,
+            table_ident,
+        ))),
         Err(e) => TableResult::Error(format!("Failed to load table: {}", e)),
     }
 }
@@ -432,11 +396,10 @@ pub fn rest_catalog_rename_table(
     src_table_ident: ElixirTableIdent,
     dest_table_ident: ElixirTableIdent,
 ) -> (Atom, HashMap<String, String>) {
-    let runtime = catalog_resource.runtime.clone();
     let src_table_ident_rust: TableIdent = src_table_ident.clone().into();
     let dest_table_ident_rust: TableIdent = dest_table_ident.clone().into();
 
-    let result = runtime.block_on(async {
+    let result = catalog_resource.runtime.block_on(async {
         let catalog = catalog_resource.get_catalog().await?;
         catalog
             .rename_table(&src_table_ident_rust, &dest_table_ident_rust)

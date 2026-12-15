@@ -1,83 +1,34 @@
 use rustler::{Atom, ResourceArc};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use tokio::runtime::Runtime;
+use std::sync::Mutex;
 
 use iceberg::table::Table;
-use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
-use iceberg_catalog_rest::{RestCatalog, RestCatalogBuilder};
+use iceberg::TableIdent;
 
 use crate::atoms;
+use crate::catalog::RestCatalogResource;
 
-// Smart Table Resource that can recreate Table instances as needed
-// while maintaining RefUnwindSafe compatibility
 pub struct SmartTableResource {
-    // RefUnwindSafe components for recreating catalog/table
-    uri: String,
-    warehouse: Option<String>,
-    props: HashMap<String, String>,
-    namespace: String,
-    table_name: String,
-    runtime: Arc<Runtime>,
-
-    // Cached metadata - only updated when explicitly invalidated
-    metadata_cache: Arc<Mutex<Option<HashMap<String, String>>>>,
+    catalog: ResourceArc<RestCatalogResource>,
+    ident: TableIdent,
+    metadata_cache: Mutex<Option<HashMap<String, String>>>,
 }
-
-unsafe impl Send for SmartTableResource {}
-unsafe impl Sync for SmartTableResource {}
 
 #[rustler::resource_impl]
 impl rustler::Resource for SmartTableResource {}
 
 impl SmartTableResource {
-    pub fn new(
-        uri: String,
-        warehouse: Option<String>,
-        props: HashMap<String, String>,
-        namespace: String,
-        table_name: String,
-        runtime: Arc<Runtime>,
-    ) -> Self {
+    pub fn new(catalog: ResourceArc<RestCatalogResource>, ident: TableIdent) -> Self {
         Self {
-            uri,
-            warehouse,
-            props,
-            namespace,
-            table_name,
-            runtime,
-            metadata_cache: Arc::new(Mutex::new(None)),
+            catalog,
+            ident,
+            metadata_cache: Mutex::new(None),
         }
-    }
-
-    fn build_table_ident(&self) -> TableIdent {
-        let namespace_parts: Vec<&str> = self.namespace.split('.').collect();
-        let namespace_ident =
-            NamespaceIdent::from_vec(namespace_parts.iter().map(|s| s.to_string()).collect())
-                .unwrap();
-        TableIdent::new(namespace_ident, self.table_name.clone())
-    }
-
-    async fn get_catalog(&self) -> iceberg::Result<RestCatalog> {
-        let mut props = self.props.clone();
-        props.insert("uri".to_string(), self.uri.clone());
-        if let Some(warehouse) = &self.warehouse {
-            props.insert("warehouse".to_string(), warehouse.clone());
-        }
-
-        RestCatalogBuilder::default()
-            .load("ex_iceberg", props)
-            .await
     }
 
     fn get_table(&self) -> Result<Table, String> {
-        let table_ident = self.build_table_ident();
-
-        self.runtime
-            .block_on(async {
-                let catalog = self.get_catalog().await?;
-                catalog.load_table(&table_ident).await
-            })
+        self.catalog
+            .load_table(&self.ident)
             .map_err(|e| format!("Failed to load table: {}", e))
     }
 

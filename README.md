@@ -64,7 +64,7 @@ catalog = ExIceberg.Rest.Catalog.new("my_catalog", config)
 ### Prerequisites
 
 - Elixir 1.16+
-- Rust toolchain (only for local compilation)
+- Rust 1.95+ for local compilation. Use the version in `rust-toolchain.toml` with rustup to avoid [NIF loading failures on macOS 27](https://github.com/rust-lang/rust/issues/157750).
 - Docker (for integration tests)
 
 ### Setup
