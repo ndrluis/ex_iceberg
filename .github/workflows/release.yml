@@ -10,34 +10,31 @@ on:
       # Also run if this file changes.
       - ".github/workflows/release.yml"
     tags:
-      # Tags will always run.
-      - "*"
+      - "v*"
   pull_request:
     paths:
       # In PRs we only run if this file changes.
       - ".github/workflows/release.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build_release:
-    name: NIF ${{ matrix.nif }} - ${{ matrix.job.target }} (${{ matrix.job.os }} | ${{ matrix.job.variant || 'default' }})
+    name: NIF ${{ matrix.nif }} - ${{ matrix.job.target }} (${{ matrix.job.os }})
     runs-on: ${{ matrix.job.os }}
-
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
 
     strategy:
       fail-fast: false
       matrix:
         nif: ["2.15"]
         job:
-          - { target: aarch64-apple-darwin, os: macos-13 }
+          - { target: aarch64-apple-darwin, os: macos-15 }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04, use-cross: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-22.04, use-cross: true }
           - { target: arm-unknown-linux-gnueabihf, os: ubuntu-22.04, use-cross: true }
-          - { target: x86_64-apple-darwin, os: macos-13 }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
           - { target: x86_64-pc-windows-gnu, os: windows-2022 }
           - { target: x86_64-pc-windows-msvc, os: windows-2022 }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
@@ -45,18 +42,20 @@ jobs:
 
     steps:
       - name: Checkout source code
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Extract crate information
         shell: bash
         run: |
-          # Get the project version from mix.exs
-          echo "PROJECT_VERSION=$(sed -n 's/^  @version "\(.*\)"/\1/p' mix.exs | head -n1)" >> $GITHUB_ENV
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          target: ${{ matrix.job.target }}
+          version=$(sed -n 's/^  @version "\([0-9A-Za-z.+-]*\)"/\1/p' mix.exs)
+          test -n "$version"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Release tag does not match mix.exs" >&2
+            exit 1
+          fi
+          echo "PROJECT_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Add target
         shell: bash
@@ -65,7 +64,7 @@ jobs:
 
       - name: Build the project
         id: build-crate
-        uses: philss/rustler-precompiled-action@v1.1.4
+        uses: philss/rustler-precompiled-action@67ed0cc2d6a423e4c4cd9ad651dcc6c90f802cdb # v1.1.5
         with:
           project-name: ex_iceberg
           project-version: ${{ env.PROJECT_VERSION }}
@@ -73,21 +72,39 @@ jobs:
           nif-version: ${{ matrix.nif }}
           use-cross: ${{ matrix.job.use-cross }}
           project-dir: "native/ex_iceberg"
-
-      - name: Artifact attestation
-        uses: actions/attest-build-provenance@v3
-        with:
-          subject-path: ${{ steps.build-crate.outputs.file-path }}
+          cargo-args: "--locked"
 
       - name: Artifact upload
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.build-crate.outputs.file-name }}
           path: ${{ steps.build-crate.outputs.file-path }}
+          if-no-files-found: error
 
-      - name: Publish archives and packages
-        uses: softprops/action-gh-release@v2
+  publish:
+    needs: build_release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download NIFs from this build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          files: |
-            ${{ steps.build-crate.outputs.file-path }}
-        if: startsWith(github.ref, 'refs/tags/')
+          pattern: '*ex_iceberg-v*.tar.gz'
+          path: artifacts
+          merge-multiple: true
+
+      - name: Attest release archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'artifacts/*.tar.gz'
+          create-storage-record: false
+
+      - name: Publish release archives
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          files: 'artifacts/*.tar.gz'
+          fail_on_unmatched_files: true

@@ -30,18 +30,18 @@ defmodule ExIceberg.Rest.Catalog do
   ## Examples
 
       config = %{
-        uri: "http://localhost:8181",
+        uri: "http://localhost:8181/api/catalog",
         token: "my-token",
-        warehouse: "s3://my-bucket/warehouse"
+        warehouse: "my_warehouse"
       }
 
       # Or with OAuth2:
       config = %{
-        uri: "http://localhost:8181",
+        uri: "http://localhost:8181/api/catalog",
         credential: "client_id:client_secret",
-        oauth2_server_uri: "http://keycloak:8080/realms/iceberg/protocol/openid-connect/token",
-        scope: "lakekeeper",
-        warehouse: "s3://my-bucket/warehouse"
+        oauth2_server_uri: "http://localhost:8181/api/catalog/v1/oauth/tokens",
+        scope: "PRINCIPAL_ROLE:ALL",
+        warehouse: "my_warehouse"
       }
       catalog = ExIceberg.Rest.Catalog.new("my_catalog", config)
   """

@@ -15,6 +15,22 @@ defmodule ExIceberg.Rest.CatalogTest do
       assert is_reference(catalog.nif_catalog_resource)
     end
 
+    test "inspecting the catalog or its config does not disclose authentication secrets" do
+      catalog =
+        Catalog.new("private", %{
+          uri: "https://catalog.example",
+          credential: "client:private-secret",
+          token: "private-token"
+        })
+
+      for value <- [catalog, catalog.config] do
+        output = inspect(value)
+        assert output =~ "https://catalog.example"
+        refute output =~ "private-secret"
+        refute output =~ "private-token"
+      end
+    end
+
     test "creates a catalog with OAuth2 config" do
       config = %{
         uri: "http://localhost:8181",

@@ -1,11 +1,11 @@
 defmodule ExIceberg.Rest.CatalogIntegrationTest do
   use ExUnit.Case, async: true
   alias ExIceberg.Rest.Catalog
-  alias ExIceberg.{NamespaceIdent, TableIdent}
+  alias ExIceberg.{NamespaceIdent, Table, TableIdent}
+  alias ExIceberg.Table.{ManifestsTable, MetadataTable, SnapshotsTable}
 
   @moduletag :integration
 
-  # Test schemas using the new API
   defmodule SimpleSchema do
     use ExIceberg.Schema
 
@@ -47,7 +47,7 @@ defmodule ExIceberg.Rest.CatalogIntegrationTest do
 
     schema "complex_types" do
       field(:id, :long, required: true)
-      field(:tags, ExIceberg.Types.list(:string, element_required: false))
+      field(:tags, ExIceberg.Types.list(:string, element_required: true))
       field(:metadata, ExIceberg.Types.map(:string, :string, value_required: false))
 
       field(
@@ -61,518 +61,429 @@ defmodule ExIceberg.Rest.CatalogIntegrationTest do
     end
   end
 
-  @config %{
-    uri: "http://localhost:8181/catalog",
-    warehouse: "demo"
-  }
+  @api "http://127.0.0.1:8181/api"
+  @uri "#{@api}/catalog"
+  @token_url "#{@uri}/v1/oauth/tokens"
+  @scope "PRINCIPAL_ROLE:ALL"
+  @credential "root:ex_iceberg_test"
 
-  @oauth2_config %{
-    uri: "http://localhost:8181/catalog",
-    warehouse: "demo",
-    credential: "exiceberg:2OR3eRvYfSZzzZ16MlPd95jhLnOaLM52",
-    oauth2_server_uri: "http://localhost:30080/realms/iceberg/protocol/openid-connect/token",
-    scope: "lakekeeper"
-  }
+  setup_all do
+    response =
+      Req.post!(@token_url,
+        auth: {:basic, @credential},
+        form: [grant_type: "client_credentials", scope: @scope]
+      )
 
-  defp generate_unique_name(base) do
-    hash = :crypto.strong_rand_bytes(8) |> Base.encode16() |> String.downcase()
-    "#{base}_#{hash}"
-  end
+    assert %Req.Response{status: 200, body: %{"access_token" => token}} = response
+    http = Req.new(base_url: @api, auth: {:bearer, token}, retry: false)
+    warehouse = unique_name("ex_iceberg")
+    location = "file:///tmp/#{warehouse}/"
+    path = "/management/v1/catalogs/#{warehouse}"
 
-  defp setup_warehouse(warehouse_name \\ "demo") do
-    try do
-      # Get OAuth2 token for management API
-      token_request = %{
-        "grant_type" => "client_credentials",
-        "client_id" => "exiceberg",
-        "client_secret" => "2OR3eRvYfSZzzZ16MlPd95jhLnOaLM52",
-        "scope" => "lakekeeper"
-      }
+    catalog = %{
+      name: warehouse,
+      type: "INTERNAL",
+      properties: %{
+        "default-base-location" => location,
+        # A rename changes the namespace, not the location of the existing files.
+        "polaris.config.allow.unstructured.table.location" => "true"
+      },
+      storageConfigInfo: %{storageType: "FILE", allowedLocations: [location]}
+    }
 
-      token_response =
-        Req.post!(
-          "http://localhost:30080/realms/iceberg/protocol/openid-connect/token",
-          form: token_request
-        )
+    assert %{status: 201} =
+             Req.post!(http, url: "/management/v1/catalogs", json: %{catalog: catalog})
 
-      access_token = token_response.body["access_token"]
+    on_exit(fn -> assert %{status: 204} = Req.delete!(http, url: path) end)
 
-      # Accept terms of use (bootstrap)
-      bootstrap_request = %{
-        "accept-terms-of-use" => true
-      }
-
-      # Only proceed if bootstrap succeeds
-      case Req.post(
-             "http://localhost:8181/management/v1/bootstrap",
-             headers: [{"Authorization", "Bearer #{access_token}"}],
-             json: bootstrap_request
-           ) do
-        {:ok, %{status: status}} when status in [200, 201, 204, 400, 409] ->
-          # 204/400/409 means already bootstrapped, which is fine - proceed to warehouse creation
-          :ok
-
-        {:ok, response} ->
-          IO.puts("Unexpected bootstrap response: #{inspect(response)}")
-          :error
-
-        {:error, reason} ->
-          IO.puts("Failed to bootstrap: #{inspect(reason)}")
-          :error
-      end
-
-      # Create warehouse using management API (only after bootstrap succeeds)
-      warehouse_request = %{
-        "warehouse-name" => warehouse_name,
-        "project-id" => "00000000-0000-0000-0000-000000000000",
-        "storage-profile" => %{
-          "type" => "s3",
-          "bucket" => "examples",
-          "key-prefix" => "initial-warehouse",
-          "assume-role-arn" => nil,
-          "endpoint" => "http://host.docker.internal:9000",
-          "region" => "local-01",
-          "path-style-access" => true,
-          "flavor" => "minio",
-          "sts-enabled" => true
-        },
-        "storage-credential" => %{
-          "type" => "s3",
-          "credential-type" => "access-key",
-          "aws-access-key-id" => "minio-root-user",
-          "aws-secret-access-key" => "minio-root-password"
-        }
-      }
-
-      case Req.post(
-             "http://localhost:8181/management/v1/warehouse",
-             headers: [{"Authorization", "Bearer #{access_token}"}],
-             json: warehouse_request
-           ) do
-        {:ok, %{status: status}} when status in [200, 201, 400, 409] ->
-          # 400/409 means warehouse already exists, which is fine
-          :ok
-
-        {:ok, response} ->
-          IO.puts("Unexpected warehouse creation response: #{inspect(response)}")
-          :error
-
-        {:error, reason} ->
-          IO.puts("Failed to create warehouse: #{inspect(reason)}")
-          :error
-      end
-    rescue
-      e ->
-        IO.puts("Exception during warehouse setup: #{inspect(e)}")
-        :error
-    end
-  end
-
-  setup do
-    setup_warehouse()
-  end
-
-  describe "new/2" do
-    test "successfully creates a catalog instance" do
-      catalog = Catalog.new("test_catalog", @config)
-
-      assert %Catalog{} = catalog
-      assert catalog.name == "test_catalog"
-      assert catalog.config.uri == "http://localhost:8181/catalog"
-      assert catalog.config.warehouse == "demo"
-      assert is_reference(catalog.nif_catalog_resource)
-    end
-  end
-
-  describe "list_namespaces/1" do
-    test "successfully lists namespaces from real server" do
-      catalog = Catalog.new("test_catalog", @oauth2_config)
-
-      {:ok, %Catalog{} = updated_catalog, namespaces} = Catalog.list_namespaces(catalog)
-      assert %Catalog{} = updated_catalog
-      assert is_list(namespaces)
-      assert Enum.all?(namespaces, &match?(%NamespaceIdent{}, &1))
-      assert length(namespaces) >= 0
-    end
-
-    test "handles server connection errors gracefully" do
-      invalid_config = %{uri: "http://invalid-host:9999", warehouse: "demo"}
-      catalog = Catalog.new("test_catalog", invalid_config)
-
-      {:error, %Catalog{} = updated_catalog, reason} = Catalog.list_namespaces(catalog)
-      assert %Catalog{} = updated_catalog
-      assert is_binary(reason)
-      assert String.contains?(reason, "Failed to list namespaces")
-    end
-  end
-
-  describe "create_namespace/3" do
-    test "successfully creates a new namespace" do
-      namespace_name = generate_unique_name("test_namespace")
-      namespace = NamespaceIdent.new(namespace_name)
-      catalog = Catalog.new("test_catalog", @oauth2_config)
-
-      {:ok, %Catalog{} = updated_catalog, response} =
-        Catalog.create_namespace(catalog, namespace, %{})
-
-      assert %Catalog{} = updated_catalog
-      assert %NamespaceIdent{} = response
-      assert response.parts == [namespace_name]
-    end
-
-    test "handles server connection errors when creating namespace" do
-      namespace_name = generate_unique_name("test_namespace")
-      namespace = NamespaceIdent.new(namespace_name)
-      invalid_config = %{uri: "http://invalid-host:9999", warehouse: "demo"}
-      catalog = Catalog.new("test_catalog", invalid_config)
-
-      {:error, %Catalog{} = updated_catalog, reason} =
-        Catalog.create_namespace(catalog, namespace, %{})
-
-      assert %Catalog{} = updated_catalog
-      assert is_binary(reason)
-      assert String.contains?(reason, "Failed to create namespace")
-    end
-
-    test "handles duplicate namespace creation" do
-      namespace_name = generate_unique_name("duplicate_namespace")
-      namespace = NamespaceIdent.new(namespace_name)
-      catalog = Catalog.new("test_catalog", @oauth2_config)
-
-      {:ok, updated_catalog, _response} = Catalog.create_namespace(catalog, namespace, %{})
-
-      {:error, %Catalog{} = final_catalog, reason} =
-        Catalog.create_namespace(updated_catalog, namespace, %{})
-
-      assert %Catalog{} = final_catalog
-      assert is_binary(reason)
-
-      assert String.contains?(reason, "409") or
-               String.contains?(reason, "conflict") or
-               String.contains?(reason, "already exists")
-    end
-  end
-
-  describe "table operations" do
-    test "table lifecycle: create, exists, load, rename, drop" do
-      namespace_name = generate_unique_name("table_test")
-      namespace = NamespaceIdent.new(namespace_name)
-      table_name = SimpleSchema.__table_name__()
-      new_table_name = "#{table_name}_renamed"
-      catalog = Catalog.new("test_catalog", @oauth2_config)
-
-      {:ok, catalog, _} = Catalog.create_namespace(catalog, namespace, %{})
-
-      table_ident = TableIdent.new(namespace, table_name)
-      {:ok, catalog, false} = Catalog.table_exists?(catalog, table_ident)
-
-      {:ok, catalog, table} =
-        SimpleSchema.create_table(catalog, table_ident, %{"owner" => "test"})
-
-      assert %ExIceberg.Table{} = table
-
-      {:ok, catalog, true} = Catalog.table_exists?(catalog, table_ident)
-
-      # Test load_table
-      {:ok, catalog, table} = Catalog.load_table(catalog, table_ident)
-      assert %ExIceberg.Table{} = table
-
-      # Test rename_table
-      new_table_ident = TableIdent.new(namespace, new_table_name)
-
-      {:ok, catalog, rename_response} =
-        Catalog.rename_table(catalog, table_ident, new_table_ident)
-
-      assert is_map(rename_response)
-      assert Map.has_key?(rename_response, "renamed")
-
-      assert String.contains?(
-               rename_response["renamed"],
-               "#{namespace_name}.#{table_name} -> #{namespace_name}.#{new_table_name}"
+    assert %{status: 201} =
+             Req.put!(http,
+               url: "#{path}/catalog-roles/catalog_admin/grants",
+               json: %{grant: %{type: "catalog", privilege: "CATALOG_MANAGE_CONTENT"}}
              )
 
-      # Verify original table no longer exists
-      {:ok, catalog, false} = Catalog.table_exists?(catalog, table_ident)
+    config = %{
+      uri: @uri,
+      warehouse: warehouse,
+      credential: @credential,
+      oauth2_server_uri: @token_url,
+      scope: @scope
+    }
 
-      # Verify renamed table exists
-      {:ok, catalog, true} = Catalog.table_exists?(catalog, new_table_ident)
+    [
+      catalog: Catalog.new("polaris", config),
+      config: config,
+      http: http,
+      token: token,
+      location: location
+    ]
+  end
 
-      # Load the renamed table to test metadata
-      {:ok, catalog, renamed_table} = Catalog.load_table(catalog, new_table_ident)
-      assert %ExIceberg.Table{} = renamed_table
+  defp unique_name(prefix), do: prefix <> "_" <> Base.encode16(:crypto.strong_rand_bytes(8))
 
-      # Get metadata from renamed table
-      table_metadata = ExIceberg.Table.metadata(renamed_table)
-      assert is_map(table_metadata)
-      assert Map.has_key?(table_metadata, "table_uuid")
-      assert Map.has_key?(table_metadata, "format_version")
-      assert Map.has_key?(table_metadata, "location")
-      assert Map.has_key?(table_metadata, "schema_id")
-      assert Map.has_key?(table_metadata, "fields")
-      assert Map.has_key?(table_metadata, "properties")
+  defp namespace_path(warehouse, namespace) do
+    "/catalog/v1/#{warehouse}/namespaces/#{Enum.join(namespace.parts, "%1F")}"
+  end
 
-      # Verify schema fields
-      fields = table_metadata["fields"]
-      assert is_list(fields)
-      # id and name fields from SimpleSchema
-      assert length(fields) == 2
+  defp create_namespace(%{catalog: catalog, http: http} = ctx, parent \\ nil) do
+    name = unique_name("ns")
+    namespace = NamespaceIdent.new(if parent, do: "#{parent}.#{name}", else: name)
+    assert {:ok, ^catalog, ^namespace} = Catalog.create_namespace(catalog, namespace)
+    path = namespace_path(ctx.config.warehouse, namespace)
 
-      # Check that we have the expected fields
-      field_names = Enum.map(fields, fn field -> field["name"] end)
-      assert "id" in field_names
-      assert "name" in field_names
+    # Use the server's current names, including tables renamed before an assertion failed.
+    on_exit(fn ->
+      assert %{status: 200, body: %{"identifiers" => tables}} =
+               Req.get!(http, url: "#{path}/tables")
 
-      # Verify field properties
-      id_field = Enum.find(fields, fn field -> field["name"] == "id" end)
-      assert id_field["required"] == true
-      assert String.contains?(id_field["type"], "Long")
+      for %{"name" => table} <- tables do
+        assert %{status: 204} = Req.delete!(http, url: "#{path}/tables/#{table}")
+      end
 
-      name_field = Enum.find(fields, fn field -> field["name"] == "name" end)
-      assert name_field["required"] == false
-      assert String.contains?(name_field["type"], "String")
+      assert %{status: 204} = Req.delete!(http, url: path)
+    end)
 
-      # Test Table.inspect functionality on renamed table
-      metadata_table = ExIceberg.Table.inspect(renamed_table)
-      assert %ExIceberg.Table.MetadataTable{} = metadata_table
+    namespace
+  end
 
-      # Test SnapshotsTable
-      snapshots_table = ExIceberg.Table.MetadataTable.snapshots(metadata_table)
-      assert %ExIceberg.Table.SnapshotsTable{} = snapshots_table
+  defp setup_table(ctx) do
+    namespace = create_namespace(ctx)
+    [namespace: namespace, ident: TableIdent.new(namespace, SimpleSchema.__table_name__())]
+  end
 
-      # Test ManifestsTable
-      manifests_table = ExIceberg.Table.MetadataTable.manifests(metadata_table)
-      assert %ExIceberg.Table.ManifestsTable{} = manifests_table
+  defp create_table(catalog, ident, properties \\ %{}) do
+    assert {:ok, ^catalog, %Table{} = table} =
+             SimpleSchema.create_table(catalog, ident, properties)
 
-      {:ok, _final_catalog, drop_response} =
-        Catalog.drop_table(catalog, new_table_ident)
+    table
+  end
 
-      assert %TableIdent{} = drop_response
-      assert drop_response == new_table_ident
+  defp load_metadata(catalog, ident) do
+    assert {:ok, ^catalog, %Table{} = table} = Catalog.load_table(catalog, ident)
+    Table.metadata(table)
+  end
+
+  describe "authentication" do
+    test "client credentials and a bearer token see the same namespaces", ctx do
+      namespace = create_namespace(ctx)
+      config = %{uri: @uri, warehouse: ctx.config.warehouse, token: ctx.token}
+      reader = Catalog.new("token", config)
+
+      assert {:ok, ^reader, namespaces} = Catalog.list_namespaces(reader)
+      assert namespace in namespaces
     end
 
-    test "table metadata caching and invalidation" do
-      namespace_name = generate_unique_name("cache_test")
-      namespace = NamespaceIdent.new(namespace_name)
-      table_name = SimpleSchema.__table_name__()
-      catalog = Catalog.new("test_catalog", @oauth2_config)
+    test "rejects a wrong client secret at the real token endpoint", ctx do
+      catalog = Catalog.new("invalid", %{ctx.config | credential: "root:wrong"})
 
-      {:ok, catalog, _} = Catalog.create_namespace(catalog, namespace, %{})
-      table_ident = TableIdent.new(namespace, table_name)
-      {:ok, catalog, table} = SimpleSchema.create_table(catalog, table_ident, %{})
-
-      # First call - fetches from catalog
-      metadata1 = ExIceberg.Table.metadata(table)
-      assert is_map(metadata1)
-
-      # Second call - should use cache (fast)
-      metadata2 = ExIceberg.Table.metadata(table)
-      assert metadata1 == metadata2
-
-      # Invalidate cache
-      ExIceberg.Table.invalidate_cache(table)
-
-      # Next call - fetches fresh from catalog
-      metadata3 = ExIceberg.Table.metadata(table)
-      # Content should be same, but was fetched fresh
-      assert metadata1 == metadata3
-
-      # Clean up
-      {:ok, _catalog, _} = Catalog.drop_table(catalog, table_ident)
+      assert {:error, ^catalog, reason} = Catalog.list_namespaces(catalog)
+      assert reason =~ ~r/401|invalid_client|unauthorized/i
     end
 
-    test "load_table fails for non-existent table" do
-      namespace_name = generate_unique_name("load_test")
-      namespace = NamespaceIdent.new(namespace_name)
-      table_name = "non_existent_table"
-      catalog = Catalog.new("test_catalog", @oauth2_config)
+    test "an invalid bearer token is not interpreted as an absent table", ctx do
+      namespace = create_namespace(ctx)
+      ident = TableIdent.new(namespace, "private_table")
+      create_table(ctx.catalog, ident)
 
-      {:ok, catalog, _} = Catalog.create_namespace(catalog, namespace, %{})
-      table_ident = TableIdent.new(namespace, table_name)
-      {:error, _updated_catalog, reason} = Catalog.load_table(catalog, table_ident)
-      assert is_binary(reason)
-      assert String.contains?(reason, "Failed to load table")
-    end
+      catalog =
+        Catalog.new("invalid", %{uri: @uri, warehouse: ctx.config.warehouse, token: "invalid"})
 
-    test "table_exists returns false for non-existent table" do
-      namespace_name = generate_unique_name("nonexist_test")
-      namespace = NamespaceIdent.new(namespace_name)
-      table_name = "non_existent_table"
-      catalog = Catalog.new("test_catalog", @oauth2_config)
-
-      table_ident = TableIdent.new(namespace, table_name)
-      {:ok, _updated_catalog, false} = Catalog.table_exists?(catalog, table_ident)
-    end
-
-    test "rename_table fails for non-existent table" do
-      namespace_name = generate_unique_name("rename_test")
-      namespace = NamespaceIdent.new(namespace_name)
-      table_name = "non_existent_table"
-      new_table_name = "new_table_name"
-      catalog = Catalog.new("test_catalog", @oauth2_config)
-
-      {:ok, catalog, _} = Catalog.create_namespace(catalog, namespace, %{})
-
-      src_table_ident = TableIdent.new(namespace, table_name)
-      dest_table_ident = TableIdent.new(namespace, new_table_name)
-
-      {:error, _updated_catalog, reason} =
-        Catalog.rename_table(catalog, src_table_ident, dest_table_ident)
-
-      assert is_binary(reason)
-      assert String.contains?(reason, "Failed to rename table")
-    end
-
-    test "rename_table can move table between namespaces" do
-      src_namespace_name = generate_unique_name("src_ns")
-      dest_namespace_name = generate_unique_name("dest_ns")
-      src_namespace = NamespaceIdent.new(src_namespace_name)
-      dest_namespace = NamespaceIdent.new(dest_namespace_name)
-      table_name = SimpleSchema.__table_name__()
-      catalog = Catalog.new("test_catalog", @oauth2_config)
-
-      # Create both namespaces
-      {:ok, catalog, _} = Catalog.create_namespace(catalog, src_namespace, %{})
-      {:ok, catalog, _} = Catalog.create_namespace(catalog, dest_namespace, %{})
-
-      # Create table in source namespace
-      src_table_ident = TableIdent.new(src_namespace, table_name)
-
-      {:ok, catalog, _table} =
-        SimpleSchema.create_table(catalog, src_table_ident, %{"owner" => "test"})
-
-      # Verify table exists in source namespace
-      dest_table_ident = TableIdent.new(dest_namespace, table_name)
-      {:ok, catalog, true} = Catalog.table_exists?(catalog, src_table_ident)
-      {:ok, catalog, false} = Catalog.table_exists?(catalog, dest_table_ident)
-
-      # Rename/move table to destination namespace
-      {:ok, catalog, rename_response} =
-        Catalog.rename_table(catalog, src_table_ident, dest_table_ident)
-
-      assert is_map(rename_response)
-      assert Map.has_key?(rename_response, "renamed")
-
-      # Verify table no longer exists in source namespace
-      {:ok, catalog, false} = Catalog.table_exists?(catalog, src_table_ident)
-
-      # Verify table exists in destination namespace
-      {:ok, catalog, true} = Catalog.table_exists?(catalog, dest_table_ident)
-
-      # Clean up
-      {:ok, _catalog, _} = Catalog.drop_table(catalog, dest_table_ident)
-    end
-
-    test "table operations fail with invalid server" do
-      namespace_name = generate_unique_name("table_test")
-      namespace = NamespaceIdent.new(namespace_name)
-      table_name = SimpleSchema.__table_name__()
-      invalid_config = %{uri: "http://invalid-host:9999", warehouse: "demo"}
-      catalog = Catalog.new("test_catalog", invalid_config)
-
-      table_ident = TableIdent.new(namespace, table_name)
-      {:error, _catalog, reason} = Catalog.table_exists?(catalog, table_ident)
-      assert is_binary(reason)
+      assert {:error, ^catalog, _} = Catalog.table_exists?(catalog, ident)
+      assert {:error, ^catalog, _} = Catalog.drop_table(catalog, ident)
+      assert {:ok, _, true} = Catalog.table_exists?(ctx.catalog, ident)
     end
   end
 
-  describe "schema-based type support" do
-    test "create table with all primitive types" do
-      namespace_name = generate_unique_name("primitive_test")
-      namespace = NamespaceIdent.new(namespace_name)
-      catalog = Catalog.new("test_catalog", @oauth2_config)
+  describe "namespaces" do
+    test "lists only top-level namespaces and preserves nested identifiers", ctx do
+      parent = create_namespace(ctx)
+      child = create_namespace(ctx, parent)
+      assert {:ok, _, namespaces} = Catalog.list_namespaces(ctx.catalog)
+      assert parent in namespaces
+      refute child in namespaces
 
-      {:ok, catalog, _} = Catalog.create_namespace(catalog, namespace, %{})
+      ident = TableIdent.new(child, "events")
+      original = create_table(ctx.catalog, ident)
+      assert load_metadata(ctx.catalog, ident) == Table.metadata(original)
 
-      table_ident = TableIdent.new(namespace, PrimitiveTypesSchema.__table_name__())
-
-      {:ok, updated_catalog, table} =
-        PrimitiveTypesSchema.create_table(catalog, table_ident, %{"test" => "primitive_types"})
-
-      assert %Catalog{} = updated_catalog
-      assert %ExIceberg.Table{} = table
+      assert {:ok, _, false} =
+               Catalog.table_exists?(ctx.catalog, TableIdent.new(parent, "events"))
     end
 
-    test "create table with parametric types" do
-      namespace_name = generate_unique_name("parametric_test")
-      namespace = NamespaceIdent.new(namespace_name)
-      catalog = Catalog.new("test_catalog", @oauth2_config)
+    test "duplicate creation fails without replacing the namespace", %{catalog: catalog} = ctx do
+      namespace = create_namespace(ctx)
+      assert {:error, ^catalog, reason} = Catalog.create_namespace(catalog, namespace)
+      assert reason =~ ~r/409|conflict|already exists/i
 
-      {:ok, catalog, _} = Catalog.create_namespace(catalog, namespace, %{})
-
-      table_ident = TableIdent.new(namespace, ParametricTypesSchema.__table_name__())
-
-      {:ok, updated_catalog, table} =
-        ParametricTypesSchema.create_table(catalog, table_ident, %{"test" => "parametric_types"})
-
-      assert %Catalog{} = updated_catalog
-      assert %ExIceberg.Table{} = table
+      assert {:ok, ^catalog, namespaces} = Catalog.list_namespaces(catalog)
+      assert Enum.count(namespaces, &(&1 == namespace)) == 1
     end
 
-    test "create table with complex types" do
-      namespace_name = generate_unique_name("complex_test")
-      namespace = NamespaceIdent.new(namespace_name)
-      catalog = Catalog.new("test_catalog", @oauth2_config)
+    test "cannot create a table in a missing namespace", %{catalog: catalog} do
+      namespace = NamespaceIdent.new(unique_name("missing"))
+      ident = TableIdent.new(namespace, "events")
 
-      {:ok, catalog, _} = Catalog.create_namespace(catalog, namespace, %{})
-
-      table_ident = TableIdent.new(namespace, ComplexTypesSchema.__table_name__())
-
-      {:ok, updated_catalog, table} =
-        ComplexTypesSchema.create_table(catalog, table_ident, %{"test" => "complex_types"})
-
-      assert %Catalog{} = updated_catalog
-      assert %ExIceberg.Table{} = table
-    end
-
-    test "create table fails with invalid server" do
-      namespace_name = generate_unique_name("primitive_test")
-      namespace = NamespaceIdent.new(namespace_name)
-      invalid_config = %{uri: "http://invalid-host:9999", warehouse: "demo"}
-      catalog = Catalog.new("test_catalog", invalid_config)
-
-      table_ident = TableIdent.new(namespace, PrimitiveTypesSchema.__table_name__())
-
-      {:error, _catalog, reason} =
-        PrimitiveTypesSchema.create_table(catalog, table_ident, %{"test" => "primitive_types"})
-
-      assert is_binary(reason)
+      assert {:error, ^catalog, reason} = SimpleSchema.create_table(catalog, ident)
+      assert reason =~ "Failed to create table"
+      assert {:ok, ^catalog, false} = Catalog.table_exists?(catalog, ident)
+      assert {:ok, ^catalog, namespaces} = Catalog.list_namespaces(catalog)
+      refute namespace in namespaces
     end
   end
 
-  describe "OAuth2 authentication" do
-    test "successfully creates catalog with OAuth2 credentials" do
-      catalog = Catalog.new("oauth2_catalog", @oauth2_config)
+  describe "table lifecycle" do
+    setup :setup_table
 
-      assert %Catalog{} = catalog
-      assert catalog.name == "oauth2_catalog"
-      assert catalog.config.uri == "http://localhost:8181/catalog"
-      assert catalog.config.warehouse == "demo"
-      assert catalog.config.credential == "exiceberg:2OR3eRvYfSZzzZ16MlPd95jhLnOaLM52"
+    test "persists schema, properties and identity through rename, then drops the table",
+         %{catalog: catalog, ident: ident} = ctx do
+      assert {:ok, ^catalog, false} = Catalog.table_exists?(catalog, ident)
+      table = create_table(catalog, ident, %{"owner" => "analytics"})
+      assert {:ok, ^catalog, true} = Catalog.table_exists?(catalog, ident)
+      metadata = load_metadata(catalog, ident)
 
-      assert catalog.config.oauth2_server_uri ==
-               "http://localhost:30080/realms/iceberg/protocol/openid-connect/token"
+      assert %{
+               "table_uuid" => uuid,
+               "format_version" => 2,
+               "schema_id" => 0,
+               "location" => location,
+               "properties" => %{"owner" => "analytics"},
+               "fields" => [
+                 %{"id" => 1, "name" => "id", "required" => true, "type" => id_type},
+                 %{"id" => 2, "name" => "name", "required" => false, "type" => name_type}
+               ]
+             } = metadata
 
-      assert catalog.config.scope == "lakekeeper"
-      assert is_reference(catalog.nif_catalog_resource)
+      assert id_type =~ "Long"
+      assert name_type =~ "String"
+      assert String.starts_with?(location, ctx.location)
+      assert metadata == Table.metadata_ref(table)
+      renamed = TableIdent.new(ident.namespace, "renamed")
+
+      assert {:ok, ^catalog, %{"renamed" => message}} =
+               Catalog.rename_table(catalog, ident, renamed)
+
+      assert message == "#{ident} -> #{renamed}"
+      assert {:ok, ^catalog, false} = Catalog.table_exists?(catalog, ident)
+      assert {:error, ^catalog, _} = Catalog.load_table(catalog, ident)
+      assert {:ok, ^catalog, true} = Catalog.table_exists?(catalog, renamed)
+      assert {:ok, ^catalog, loaded} = Catalog.load_table(catalog, renamed)
+      assert Table.metadata(loaded) == metadata
+
+      inspection = Table.inspect(loaded)
+      assert %{"table_uuid" => ^uuid, "location" => ^location} = MetadataTable.info(inspection)
+      assert %SnapshotsTable{table_metadata: ^metadata} = MetadataTable.snapshots(inspection)
+      assert %ManifestsTable{table_metadata: ^metadata} = MetadataTable.manifests(inspection)
+
+      assert {:ok, ^catalog, ^renamed} = Catalog.drop_table(catalog, renamed)
+      assert {:ok, ^catalog, false} = Catalog.table_exists?(catalog, renamed)
+      assert {:error, ^catalog, _} = Catalog.load_table(catalog, renamed)
+      assert {:error, ^catalog, reason} = Catalog.drop_table(catalog, renamed)
+      assert reason =~ "Failed to drop table"
     end
 
-    test "OAuth2 catalog can list namespaces" do
-      catalog = Catalog.new("oauth2_catalog", @oauth2_config)
+    test "duplicate create cannot overwrite the original schema or properties", ctx do
+      %{catalog: catalog, ident: ident} = ctx
+      before = create_table(catalog, ident, %{"owner" => "original"}) |> Table.metadata()
 
-      {:ok, %Catalog{} = updated_catalog, namespaces} = Catalog.list_namespaces(catalog)
-      assert %Catalog{} = updated_catalog
-      assert is_list(namespaces)
-      assert Enum.all?(namespaces, &match?(%NamespaceIdent{}, &1))
+      assert {:error, ^catalog, reason} =
+               PrimitiveTypesSchema.create_table(catalog, ident, %{"owner" => "replacement"})
+
+      assert reason =~ ~r/409|conflict|already exists/i
+      assert load_metadata(catalog, ident) == before
     end
 
-    test "OAuth2 catalog fails with invalid server" do
-      invalid_oauth2_config = %{@oauth2_config | uri: "http://invalid-host:9999"}
-      catalog = Catalog.new("oauth2_catalog", invalid_oauth2_config)
+    test "moving a table to another namespace preserves its identity", ctx do
+      %{catalog: catalog, ident: source} = ctx
+      destination = TableIdent.new(create_namespace(ctx), source.name)
+      metadata = create_table(catalog, source) |> Table.metadata()
+      assert {:ok, ^catalog, false} = Catalog.table_exists?(catalog, destination)
+      assert {:ok, ^catalog, _} = Catalog.rename_table(catalog, source, destination)
+      assert {:ok, ^catalog, false} = Catalog.table_exists?(catalog, source)
+      assert load_metadata(catalog, destination) == metadata
+    end
 
-      {:error, %Catalog{} = updated_catalog, reason} = Catalog.list_namespaces(catalog)
-      assert %Catalog{} = updated_catalog
-      assert is_binary(reason)
-      assert String.contains?(reason, "Failed to list namespaces")
+    test "a conflicting move leaves both same-named tables unchanged", ctx do
+      %{catalog: catalog, ident: source} = ctx
+      destination = TableIdent.new(create_namespace(ctx), source.name)
+      first = create_table(catalog, source) |> Table.metadata()
+      second = create_table(catalog, destination) |> Table.metadata()
+      refute first["table_uuid"] == second["table_uuid"]
+
+      assert {:error, ^catalog, reason} = Catalog.rename_table(catalog, source, destination)
+      assert reason =~ "TableAlreadyExists"
+      assert load_metadata(catalog, source) == first
+      assert load_metadata(catalog, destination) == second
+      assert {:ok, ^catalog, ^source} = Catalog.drop_table(catalog, source)
+      assert load_metadata(catalog, destination) == second
+    end
+
+    test "a failed move to a missing namespace preserves the source", ctx do
+      %{catalog: catalog, ident: source} = ctx
+      destination = TableIdent.new(NamespaceIdent.new(unique_name("missing")), source.name)
+      metadata = create_table(catalog, source) |> Table.metadata()
+
+      assert {:error, ^catalog, reason} = Catalog.rename_table(catalog, source, destination)
+      assert reason =~ "TableNotFound"
+      assert load_metadata(catalog, source) == metadata
+      assert {:ok, ^catalog, false} = Catalog.table_exists?(catalog, destination)
+    end
+
+    test "another client sees a new identity and schema after drop and recreate", ctx do
+      %{catalog: catalog, ident: ident} = ctx
+
+      reader =
+        Catalog.new("reader", %{uri: @uri, warehouse: ctx.config.warehouse, token: ctx.token})
+
+      create_table(catalog, ident, %{"owner" => "original"})
+      original = load_metadata(reader, ident)
+
+      assert {:ok, ^catalog, ^ident} = Catalog.drop_table(catalog, ident)
+      assert {:ok, ^reader, false} = Catalog.table_exists?(reader, ident)
+      assert {:ok, ^catalog, _} = ParametricTypesSchema.create_table(catalog, ident)
+
+      replacement = load_metadata(reader, ident)
+      refute replacement["table_uuid"] == original["table_uuid"]
+      refute Map.has_key?(replacement["properties"], "owner")
+      assert Enum.map(replacement["fields"], & &1["name"]) == ["id", "price", "hash"]
+    end
+
+    test "loading a missing table fails", %{catalog: catalog, ident: ident} do
+      assert {:ok, ^catalog, false} = Catalog.table_exists?(catalog, ident)
+      assert {:error, ^catalog, reason} = Catalog.load_table(catalog, ident)
+      assert reason =~ "Failed to load table"
+    end
+
+    test "renaming a missing table does not create the destination", ctx do
+      %{catalog: catalog, ident: ident} = ctx
+      destination = TableIdent.new(ident.namespace, "destination")
+
+      assert {:error, ^catalog, reason} = Catalog.rename_table(catalog, ident, destination)
+      assert reason =~ "Failed to rename table"
+      assert {:ok, ^catalog, false} = Catalog.table_exists?(catalog, destination)
+    end
+
+    test "invalidation reveals a property commit made by a different client", ctx do
+      %{catalog: catalog, ident: ident} = ctx
+      table = create_table(catalog, ident, %{"revision" => "one"})
+      cached = Table.metadata(table)
+      path = namespace_path(ctx.config.warehouse, ident.namespace)
+
+      assert %{status: 200} =
+               Req.post!(ctx.http,
+                 url: "#{path}/tables/#{ident.name}",
+                 json: %{
+                   requirements: [%{type: "assert-table-uuid", uuid: cached["table_uuid"]}],
+                   updates: [%{action: "set-properties", updates: %{revision: "two"}}]
+                 }
+               )
+
+      fresh = load_metadata(catalog, ident)
+      assert fresh["properties"]["revision"] == "two"
+      assert Table.metadata_ref(table)["properties"]["revision"] == "one"
+      assert :ok = Table.invalidate_cache(table)
+      assert Table.metadata(table) == fresh
+    end
+
+    test "a dropped table cannot be read again after invalidating its cache", ctx do
+      table = create_table(ctx.catalog, ctx.ident)
+      cached = Table.metadata(table)
+      assert {:ok, _, _} = Catalog.drop_table(ctx.catalog, ctx.ident)
+      assert Table.metadata(table) == cached
+      assert :ok = Table.invalidate_cache(table)
+      assert_raise RuntimeError, ~r/Failed to load table/, fn -> Table.metadata(table) end
+    end
+  end
+
+  describe "schema round trips" do
+    setup :setup_table
+
+    defp persisted_fields(ctx, schema) do
+      ident = TableIdent.new(ctx.namespace, schema.__table_name__())
+      assert {:ok, _, _} = schema.create_table(ctx.catalog, ident)
+      metadata = load_metadata(ctx.catalog, ident)
+      path = namespace_path(ctx.config.warehouse, ctx.namespace)
+
+      assert %{status: 200, body: %{"metadata" => iceberg}} =
+               Req.get!(ctx.http, url: "#{path}/tables/#{ident.name}")
+
+      assert iceberg["table-uuid"] == metadata["table_uuid"]
+      [%{"fields" => fields}] = iceberg["schemas"]
+      assert Enum.map(fields, & &1["name"]) == Enum.map(metadata["fields"], & &1["name"])
+      Map.new(fields, &{&1["name"], &1["type"]})
+    end
+
+    test "stores all supported primitive types", ctx do
+      assert persisted_fields(ctx, PrimitiveTypesSchema) == %{
+               "id" => "long",
+               "active" => "boolean",
+               "age" => "int",
+               "score" => "float",
+               "rating" => "double",
+               "name" => "string",
+               "user_id" => "uuid",
+               "birth_date" => "date",
+               "created_at" => "timestamp",
+               "data" => "binary"
+             }
+    end
+
+    test "preserves decimal precision and scale and fixed width", ctx do
+      assert %{"price" => "decimal(10, 2)", "hash" => "fixed[32]"} =
+               persisted_fields(ctx, ParametricTypesSchema)
+    end
+
+    test "preserves nested types and requiredness", ctx do
+      assert %{
+               "tags" => %{"type" => "list", "element" => "string", "element-required" => true},
+               "metadata" => %{
+                 "type" => "map",
+                 "key" => "string",
+                 "value" => "string",
+                 "value-required" => false
+               },
+               "address" => %{
+                 "type" => "struct",
+                 "fields" => [
+                   %{"name" => "street", "type" => "string"},
+                   %{"name" => "city", "type" => "string"},
+                   %{"name" => "zip", "type" => "int"}
+                 ]
+               }
+             } = persisted_fields(ctx, ComplexTypesSchema)
+    end
+  end
+
+  describe "connection failures" do
+    setup do
+      # A closed loopback port avoids relying on DNS or an external server.
+      catalog = Catalog.new("offline", %{uri: "http://127.0.0.1:0", warehouse: "offline"})
+      [offline: catalog, ident: TableIdent.from_string("offline.events")]
+    end
+
+    test "listing namespaces returns an error", %{offline: catalog} do
+      assert {:error, ^catalog, reason} = Catalog.list_namespaces(catalog)
+      assert reason =~ "Failed to list namespaces"
+    end
+
+    test "creating a namespace returns an error", %{offline: catalog, ident: ident} do
+      assert {:error, ^catalog, reason} = Catalog.create_namespace(catalog, ident.namespace)
+      assert reason =~ "Failed to create namespace"
+    end
+
+    test "checking existence does not return false on a transport error", ctx do
+      assert {:error, _, reason} = Catalog.table_exists?(ctx.offline, ctx.ident)
+      assert reason =~ "Failed to check table existence"
+    end
+
+    test "creating a table returns an error", ctx do
+      assert {:error, _, reason} = SimpleSchema.create_table(ctx.offline, ctx.ident)
+      assert reason =~ "Failed to create table"
+    end
+
+    test "OAuth2 cannot connect to an unavailable catalog", %{config: config} do
+      catalog = Catalog.new("offline", %{config | uri: "http://127.0.0.1:0"})
+      assert {:error, ^catalog, reason} = Catalog.list_namespaces(catalog)
+      assert reason =~ "Failed to list namespaces"
     end
   end
 end

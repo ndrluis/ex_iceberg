@@ -1,131 +1,26 @@
-# Lakekeeper-based development environment
-# Based on: https://github.com/lakekeeper/lakekeeper
-#
-# This setup provides:
-# - Lakekeeper Iceberg REST catalog
-# - PostgreSQL database
-# - MinIO object storage
-# - Keycloak for authentication (optional)
-
 services:
-  keycloak:
-    image: quay.io/keycloak/keycloak:26.0.7
-    environment:
-      - KC_BOOTSTRAP_ADMIN_USERNAME=admin
-      - KC_BOOTSTRAP_ADMIN_PASSWORD=admin
-    volumes:
-      - ./keycloak/realm.json:/opt/keycloak/data/import/realm.json
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          'exec 3<>/dev/tcp/127.0.0.1/8080;echo -e "GET /realms/iceberg/.well-known/openid-configuration HTTP/1.1\r\nhost: 127.0.0.1:8080\r\nConnection: close\r\n\r\n" >&3;grep "jwks_uri"  <&3',
-        ]
-      interval: 5s
-      timeout: 10s
-      retries: 3
-      start_period: 30s
+  polaris:
+    image: apache/polaris:1.9.1@sha256:f2a9a03f4e6ef40045c629bbd0d83d404f638e5900759438f5f4b6711a93d61c
     ports:
-      - "30080:8080"
-    command:
-      [
-        "start-dev",
-        "--metrics-enabled=true",
-        "--health-enabled=true",
-        "--import-realm",
-        "--verbose",
-        "--log-level=INFO",
-        "--features=token-exchange",
-      ]
-    networks:
-      iceberg_net:
-
-  lakekeeper:
-    image: quay.io/lakekeeper/catalog:v0.10.4
-    pull_policy: always
+      - "127.0.0.1:8181:8181"
     environment:
-      - LAKEKEEPER__PG_ENCRYPTION_KEY=This-is-NOT-Secure!
-      - LAKEKEEPER__PG_DATABASE_URL_READ=postgresql://postgres:postgres@db:5432/postgres
-      - LAKEKEEPER__PG_DATABASE_URL_WRITE=postgresql://postgres:postgres@db:5432/postgres
-      - LAKEKEEPER__OPENID_PROVIDER_URI=http://keycloak:8080/realms/iceberg
-      - LAKEKEEPER__OPENID_ADDITIONAL_ISSUERS=http://localhost:30080/realms/iceberg
-      - LAKEKEEPER__OPENID_AUDIENCE=lakekeeper
-      - LAKEKEEPER__UI__OPENID_CLIENT_ID=lakekeeper
-      - LAKEKEEPER__UI__OPENID_PROVIDER_URI=http://localhost:30080/realms/iceberg
-      - RUST_LOG=info,lakekeeper=trace,middle=trace
-    command: ["serve"]
-    restart: on-failure
+      POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,root,ex_iceberg_test
+      polaris.persistence.type: in-memory
+      # Allow only container-local storage for this disposable test server.
+      polaris.features."ALLOW_INSECURE_STORAGE_TYPES": "true"
+      polaris.features."SUPPORTED_CATALOG_STORAGE_TYPES": '["FILE"]'
+      polaris.readiness.ignore-severe-issues: "true"
+      quarkus.log.file.enabled: "false"
+      quarkus.otel.sdk.disabled: "true"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m
     healthcheck:
-      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
-      interval: 1s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      db:
-        condition: service_healthy
-      minio:
-        condition: service_healthy
-      keycloak:
-        condition: service_healthy
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    networks:
-      iceberg_net:
-    ports:
-      - "8181:8181"
-
-  migrate:
-    image: quay.io/lakekeeper/catalog:v0.10.4
-    pull_policy: always
-    environment:
-      - LAKEKEEPER__PG_ENCRYPTION_KEY=This-is-NOT-Secure!
-      - LAKEKEEPER__PG_DATABASE_URL_READ=postgresql://postgres:postgres@db:5432/postgres
-      - LAKEKEEPER__PG_DATABASE_URL_WRITE=postgresql://postgres:postgres@db:5432/postgres
-      - RUST_LOG=info
-    restart: "no"
-    command: ["migrate"]
-    depends_on:
-      db:
-        condition: service_healthy
-    networks:
-      iceberg_net:
-
-  db:
-    image: postgres:17
-    environment:
-      - POSTGRES_PASSWORD=postgres
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -p 5432 -d postgres"]
+      test: ["CMD", "curl", "--fail", "http://localhost:8182/q/health/ready"]
       interval: 2s
-      timeout: 10s
-      retries: 2
+      timeout: 5s
+      retries: 20
       start_period: 10s
-    networks:
-      iceberg_net:
-
-  minio:
-    image: bitnamilegacy/minio:2025.7.23@sha256:8935e75fa5d11295c17171e4aa49efe390a1193cd7f12e4d21b92af9ffef09d7
-    environment:
-      - MINIO_ROOT_USER=minio-root-user
-      - MINIO_ROOT_PASSWORD=minio-root-password
-      - MINIO_DEFAULT_BUCKETS=examples
-      - MINIO_BROWSER=on
-    healthcheck:
-      test: ["CMD", "mc", "stat", "local/examples"]
-      interval: 2s
-      timeout: 10s
-      retries: 2
-      start_period: 15s
-    networks:
-      iceberg_net:
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-
-networks:
-  iceberg_net:
