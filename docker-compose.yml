@@ -1,6 +1,6 @@
 services:
   polaris:
-    image: apache/polaris:1.9.1@sha256:f2a9a03f4e6ef40045c629bbd0d83d404f638e5900759438f5f4b6711a93d61c
+    image: apache/polaris:1.10.0@sha256:995bc8a05662032b966fb8de4e4fc0c20e08e10eb7cc0f48ee98eb9b1994c101
     ports:
       - "127.0.0.1:8181:8181"
     environment:
